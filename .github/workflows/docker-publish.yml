@@ -1,0 +1,102 @@
+name: Docker Publish
+
+# Continuous Delivery: build a container image and publish it to
+# GitHub Container Registry. Starts when the "CI" workflow finishes, and
+# only publishes if CI passed on a push to main, so a broken build can
+# never reach the registry. When it succeeds, "Deploy" (deploy.yml) starts.
+#
+# In a workflow_run-triggered run, github.sha is the *current* tip of main,
+# which may be newer than the commit CI tested. Everything here therefore
+# uses github.event.workflow_run.head_sha (the tested commit) instead.
+# The run name carries that sha so deploy.yml can deploy the same commit.
+run-name: >-
+  ${{ github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+  && format('Publish {0}', github.event.workflow_run.head_sha) || 'Publish skipped' }}
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+  HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+
+jobs:
+  docker-publish:
+    name: Build & Publish Container Image
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Check out tested commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.HEAD_SHA }}
+
+      - name: Compute short sha
+        id: sha
+        run: echo "short=${HEAD_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract image metadata (tags, labels)
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=sha-${{ steps.sha.outputs.short }}
+            type=raw,value=latest
+          labels: |
+            org.opencontainers.image.revision=${{ env.HEAD_SHA }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build and push image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: GIT_SHA=${{ env.HEAD_SHA }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # Feedback loop: report this stage's outcome on the tested commit.
+  notify:
+    name: Report publish result
+    needs: docker-publish
+    if: always() && needs.docker-publish.result != 'skipped'
+    runs-on: ubuntu-latest
+    permissions:
+      statuses: write
+    steps:
+      - name: Post status to the commit
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const publish = '${{ needs.docker-publish.result }}';
+            const ok = publish === 'success';
+
+            await github.rest.repos.createCommitStatus({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              sha: process.env.HEAD_SHA,
+              state: ok ? 'pending' : 'failure',
+              context: 'ci-cd/summary',
+              description: ok
+                ? 'CI passed, image published; deploying to production...'
+                : `CI passed but the Docker publish stage failed (${publish}).`,
+            });

@@ -1,0 +1,84 @@
+name: CI
+
+# Continuous Integration: install, lint, type-check, test, build.
+# Runs on every push to main and every pull request. When it passes on a
+# push to main, the "Docker Publish" workflow (docker-publish.yml) starts.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  NODE_VERSION: 26
+
+jobs:
+  ci:
+    name: Lint, Typecheck, Test, Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      # Installs the pnpm version pinned in package.json ("packageManager").
+      # Must run before setup-node so that its pnpm cache can find pnpm.
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Set up Node ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint (ESLint)
+        run: pnpm lint
+
+      - name: Type-check (tsc --noEmit)
+        run: pnpm typecheck
+
+      - name: Unit tests (vitest)
+        run: pnpm test
+
+      - name: Build production bundle
+        run: pnpm build
+
+  # Feedback loop: report this stage's outcome on the commit.
+  notify:
+    name: Report CI result
+    needs: ci
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      statuses: write
+    steps:
+      - name: Post status to the commit
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const ci = '${{ needs.ci.result }}';
+            const continues = context.eventName === 'push' && context.ref === 'refs/heads/main';
+
+            let state, description;
+            if (ci !== 'success') {
+              state = 'failure';
+              description = `CI failed (${ci}): lint/typecheck/test/build did not pass.`;
+            } else if (continues) {
+              state = 'pending';
+              description = 'CI passed; publishing container image...';
+            } else {
+              state = 'success';
+              description = 'CI passed (publish and deploy skipped for this branch/PR).';
+            }
+
+            await github.rest.repos.createCommitStatus({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              sha: context.sha,
+              state,
+              context: 'ci-cd/summary',
+              description,
+            });
